@@ -1,102 +1,295 @@
-import math
+
 import requests
 import pandas as pd
 import streamlit as st
 
-# Read-only public market scanner. No credentials and no order-placement code.
 API_BASE = "https://api.elections.kalshi.com/trade-api/v2"
 
-st.set_page_config(page_title="Kalshi AI — Market Scanner", page_icon="📊", layout="wide")
+st.set_page_config(
+    page_title="Kalshi AI — Market Scanner",
+    page_icon="📊",
+    layout="wide"
+)
+
 st.title("📊 Kalshi AI — Market Scanner")
-st.caption("Milestone 1: read-only market discovery. This app does not place trades or provide financial advice.")
+st.caption("Milestone 1: Live public market discovery. Read-only mode.")
+
+# -----------------------------
+# DATA FUNCTIONS
+# -----------------------------
 
 @st.cache_data(ttl=60)
-def fetch_markets(limit: int = 100, cursor: str | None = None):
-    params = {"status": "open", "limit": limit}
-    if cursor:
-        params["cursor"] = cursor
-    response = requests.get(f"{API_BASE}/markets", params=params, timeout=20)
+def fetch_markets(limit=100):
+    response = requests.get(
+        f"{API_BASE}/markets",
+        params={"status": "open", "limit": limit},
+        timeout=30
+    )
     response.raise_for_status()
     return response.json()
 
-def dollars(cents):
-    if cents is None:
+
+def parse_number(value):
+    if value is None or value == "":
         return None
     try:
-        return float(cents) / 100
-    except (TypeError, ValueError):
+        return float(value)
+    except (ValueError, TypeError):
         return None
 
-def first_value(row, *keys):
-    for key in keys:
-        value = row.get(key)
-        if value is not None:
-            return value
+
+def parse_price(market, dollar_field, legacy_field):
+    # New API: dollar-denominated string, e.g. "0.4500"
+    value = market.get(dollar_field)
+    if value is not None:
+        return parse_number(value)
+
+    # Legacy API: integer cents, e.g. 45
+    value = parse_number(market.get(legacy_field))
+    if value is not None:
+        return value / 100
+
     return None
 
-with st.sidebar:
-    st.header("Scanner settings")
-    page_limit = st.slider("Markets to load", min_value=20, max_value=200, value=100, step=20)
-    min_volume = st.number_input("Minimum volume (contracts)", min_value=0, value=0, step=10)
-    search = st.text_input("Search markets", placeholder="e.g. inflation, election, temperature")
-    st.caption("Refreshes cached public data every 60 seconds.")
-    refresh = st.button("Refresh data")
 
-if refresh:
-    st.cache_data.clear()
+def get_category(market):
+    category = market.get("category")
+
+    if category:
+        return category
+
+    tags = market.get("tags", [])
+
+    if isinstance(tags, list) and tags:
+        return ", ".join(str(tag) for tag in tags)
+
+    return "Uncategorized"
+
+
+# -----------------------------
+# SIDEBAR
+# -----------------------------
+
+with st.sidebar:
+    st.header("Scanner Settings")
+
+    page_limit = st.slider(
+        "Markets to load",
+        20, 200, 100, 20
+    )
+
+    min_volume = st.number_input(
+        "Minimum volume",
+        min_value=0,
+        value=0,
+        step=10
+    )
+
+    search = st.text_input(
+        "Search markets",
+        placeholder="Bitcoin, elections, sports..."
+    )
+
+    if st.button("🔄 Refresh data"):
+        st.cache_data.clear()
+        st.rerun()
+
+# -----------------------------
+# FETCH DATA
+# -----------------------------
 
 try:
     payload = fetch_markets(page_limit)
     markets = payload.get("markets", [])
+
 except requests.RequestException as exc:
-    st.error(f"Couldn't reach the Kalshi public API: {exc}")
-    st.info("Check your internet connection and try again.")
+    st.error(f"Kalshi API connection failed: {exc}")
     st.stop()
 
+except Exception as exc:
+    st.error(f"Unexpected error: {exc}")
+    st.stop()
+
+if not markets:
+    st.warning("No markets returned by Kalshi.")
+    st.stop()
+
+# -----------------------------
+# PROCESS MARKETS
+# -----------------------------
+
 rows = []
+
 for market in markets:
-    yes_bid = first_value(market, "yes_bid", "yes_bid_dollars")
-    yes_ask = first_value(market, "yes_ask", "yes_ask_dollars")
-    volume = first_value(market, "volume", "volume_fp") or 0
-    open_interest = first_value(market, "open_interest", "open_interest_fp") or 0
-    title = first_value(market, "title", "subtitle") or market.get("ticker", "Untitled market")
-    ticker = market.get("ticker", "")
+
+    yes_bid = parse_price(
+        market, "yes_bid_dollars", "yes_bid"
+    )
+
+    yes_ask = parse_price(
+        market, "yes_ask_dollars", "yes_ask"
+    )
+
+    last_price = parse_price(
+        market, "last_price_dollars", "last_price"
+    )
+
+    volume = parse_number(
+        market.get("volume_fp", market.get("volume"))
+    )
+
+    open_interest = parse_number(
+        market.get(
+            "open_interest_fp",
+            market.get("open_interest")
+        )
+    )
+
     rows.append({
-        "Market": title,
-        "Ticker": ticker,
-        "YES bid": dollars(yes_bid) if isinstance(yes_bid, (int, float)) else yes_bid,
-        "YES ask": dollars(yes_ask) if isinstance(yes_ask, (int, float)) else yes_ask,
+        "Market": market.get("title") or market.get("ticker", "Unknown"),
+        "Ticker": market.get("ticker", ""),
+        "YES Bid ($)": yes_bid,
+        "YES Ask ($)": yes_ask,
+        "Last Price ($)": last_price,
         "Volume": volume,
-        "Open interest": open_interest,
-        "Close time": market.get("close_time", ""),
-        "Category": market.get("category", ""),
+        "Open Interest": open_interest,
+        "Category": get_category(market),
+        "Close Time": market.get("close_time", ""),
+        "Status": market.get("status", "")
     })
 
 df = pd.DataFrame(rows)
-if df.empty:
-    st.warning("No open markets were returned. Try refreshing.")
-    st.stop()
 
-df["Volume_num"] = pd.to_numeric(df["Volume"], errors="coerce").fillna(0)
-df = df[df["Volume_num"] >= min_volume]
+# -----------------------------
+# FILTERS
+# -----------------------------
+
+df["Volume"] = pd.to_numeric(
+    df["Volume"], errors="coerce"
+).fillna(0)
+
+filtered = df[df["Volume"] >= min_volume].copy()
+
 if search.strip():
-    mask = df["Market"].str.contains(search, case=False, na=False) | df["Ticker"].str.contains(search, case=False, na=False)
-    df = df[mask]
+    mask = (
+        filtered["Market"].str.contains(
+            search, case=False, na=False
+        )
+        |
+        filtered["Ticker"].str.contains(
+            search, case=False, na=False
+        )
+        |
+        filtered["Category"].str.contains(
+            search, case=False, na=False
+        )
+    )
 
-c1, c2, c3 = st.columns(3)
-c1.metric("Markets loaded", len(markets))
-c2.metric("Markets after filters", len(df))
-c3.metric("Data mode", "Read only")
+    filtered = filtered[mask]
 
-st.subheader("Open markets")
-display_cols = ["Market", "Ticker", "YES bid", "YES ask", "Volume", "Open interest", "Close time", "Category"]
-st.dataframe(df[display_cols], use_container_width=True, hide_index=True)
+# -----------------------------
+# DASHBOARD METRICS
+# -----------------------------
 
-st.subheader("What happens next?")
+c1, c2, c3, c4 = st.columns(4)
+
+c1.metric("Markets Loaded", len(markets))
+c2.metric("Markets Displayed", len(filtered))
+c3.metric(
+    "Total Volume",
+    f"{df['Volume'].sum():,.0f}"
+)
+c4.metric(
+    "Categories",
+    df["Category"].nunique()
+)
+
+# -----------------------------
+# MARKET TABLE
+# -----------------------------
+
+st.subheader("🌎 Live Kalshi Markets")
+
+st.dataframe(
+    filtered,
+    use_container_width=True,
+    hide_index=True,
+    column_config={
+        "YES Bid ($)": st.column_config.NumberColumn(
+            format="$%.4f"
+        ),
+        "YES Ask ($)": st.column_config.NumberColumn(
+            format="$%.4f"
+        ),
+        "Last Price ($)": st.column_config.NumberColumn(
+            format="$%.4f"
+        ),
+        "Volume": st.column_config.NumberColumn(
+            format="%.0f"
+        ),
+        "Open Interest": st.column_config.NumberColumn(
+            format="%.0f"
+        )
+    }
+)
+
+# -----------------------------
+# CATEGORY BREAKDOWN
+# -----------------------------
+
+st.subheader("📂 Market Categories")
+
+category_counts = (
+    filtered["Category"]
+    .value_counts()
+    .rename_axis("Category")
+    .reset_index(name="Markets")
+)
+
+st.dataframe(
+    category_counts,
+    use_container_width=True,
+    hide_index=True
+)
+
+# -----------------------------
+# DIAGNOSTICS
+# -----------------------------
+
+with st.expander("🔧 API Diagnostics"):
+    st.write("API connection: Successful")
+    st.write("Markets returned:", len(markets))
+    st.write("Available fields:")
+
+    st.write(list(markets[0].keys()))
+
+    st.write("Sample market response:")
+
+    st.json(markets[0])
+
+    st.write("Markets with missing YES bids:",
+             int(df["YES Bid ($)"].isna().sum()))
+
+    st.write("Markets with missing categories:",
+             int((df["Category"] == "Uncategorized").sum()))
+
+# -----------------------------
+# NEXT MILESTONES
+# -----------------------------
+
+st.subheader("🚀 Development Roadmap")
+
 st.markdown("""
-1. Verify market data and normalize prices/fees.
-2. Save snapshots over time so we can evaluate historical market movement.
-3. Add probability estimates and a paper-trading ledger.
-4. Only after rigorous testing, consider a manual-approval order workflow.
+1. ✅ Public Kalshi market connection
+2. 🔄 Market data normalization
+3. ⬜ Historical price tracking
+4. ⬜ AI probability estimation
+5. ⬜ Market edge detection
+6. ⬜ Paper trading and performance tracking
+7. ⬜ Risk controls and manual trade approval
 """)
-st.warning("A market price is not a guaranteed true probability. Do not trade based on this first scanner.")
+
+st.warning(
+    "Market prices are not guaranteed probabilities. "
+    "This scanner does not execute trades."
+)
